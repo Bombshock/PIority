@@ -2,6 +2,11 @@
 
 All notable changes to PIority are documented here.
 
+## [1.7.1] - 2026-08-27
+
+### Fixed
+- **No more false "No Bloodlust in group!" popup for Marksmanship hunters** — MM has its own group lust (Harrier's Cry) since 11.1 and needs no pet for it, but the Bloodlust watch still demanded a Ferocity pet. A hunter who knows Harrier's Cry now counts as lust-capable and never sees the warning. Screenshot mode still forces the popup so it can be captured on any spec.
+
 ## [1.7] - 2026-08-01
 
 **Preparation for patch 12.1 — no new features.** This release exists so PIority is ready when 12.1 lands; none of the ranking, macro, or roster behaviour has changed.
