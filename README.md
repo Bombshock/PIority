@@ -13,7 +13,7 @@ The macro stays **yours**: PIority never rewrites your macro — it only swaps t
 - **Non-destructive macro editing** — only the targeting clause of the managed `/cast` line is ever changed; every other line you add to the macro is preserved exactly as you wrote it (if the line can't be found, PIority warns instead of touching the macro)
 - **Auto-pick mode** — priests automatically target the highest-priority player when everyone's spec is known; hunters automatically target the group's tank
 - **Hunter Misdirection support** — maintains an MD_H macro targeting your tank in groups or your pet when solo
-- **Bloodlust watch** — hunters in a 5-man group with no Shaman/Mage/Evoker get a warning when their summoned pet isn't Ferocity, with a one-button swap that dismisses the current pet and calls a Ferocity pet from their call slots
+- **Bloodlust watch** — hunters in a 5-man group with no Shaman/Mage/Evoker get a warning when their summoned pet isn't Ferocity, with a one-button swap that dismisses the current pet and calls a Ferocity pet from their call slots; Marksmanship hunters are exempt since Harrier's Cry needs no pet
 - **Smart defaults** — the macro resets to yourself (priest) or your pet (hunter) when you leave a group
 - **Item level display** — shows each player's average equipped ilvl alongside their spec
 - **Addon presence indicator** — highlights group members who also have PIority installed

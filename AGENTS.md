@@ -82,7 +82,7 @@ When the user requests a durable behavior change, record it here or in the relev
 
 ## Purpose
 
-A World of Warcraft Retail addon that keeps a single macro's targeting line pointed at the right group member. As a **priest**, it inspects the party/raid, ranks every member by how much their spec gains from Power Infusion (using SimulationCraft sim data, normalized by item level), and lets you click a roster row to retarget the `PI_H` macro. As a **hunter**, it points the `MD_H` Misdirection macro at the group's first tank (or your own pet when solo) and watches for a missing/wrong Bloodlust pet in 5-mans. The addon only ever edits the `@target` inside the one managed `/cast` line — every other line in the macro is preserved. This root doc owns the addon runtime and its PI data pipeline; `tools/` owns release packaging and data conversion.
+A World of Warcraft Retail addon that keeps a single macro's targeting line pointed at the right group member. As a **priest**, it inspects the party/raid, ranks every member by how much their spec gains from Power Infusion (using SimulationCraft sim data, normalized by item level), and lets you click a roster row to retarget the `PI_H` macro. As a **hunter**, it points the `MD_H` Misdirection macro at the group's first tank (or your own pet when solo) and watches for a missing/wrong Bloodlust pet in 5-mans (skipped when the hunter knows their own lust, i.e. Marksmanship's Harrier's Cry). The addon only ever edits the `@target` inside the one managed `/cast` line — every other line in the macro is preserved. This root doc owns the addon runtime and its PI data pipeline; `tools/` owns release packaging and data conversion.
 
 ## Layout
 

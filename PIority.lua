@@ -1770,6 +1770,7 @@ end
 local LUST_CLASSES     = { SHAMAN = true, MAGE = true, EVOKER = true }
 local FEROCITY_SPEC_ID = 74                   -- pet specs: 74 Ferocity, 79 Cunning, 81 Tenacity
 local PRIMAL_RAGE_IDS  = { 272678, 264667 }   -- pet lust; fallback when spec info isn't ready
+local HARRIERS_CRY_ID  = 466904               -- MM's own lust (11.1+); needs no pet
 local DISMISS_PET_ID   = 2641
 local CALL_PET_IDS     = { 883, 83242, 83243, 83244, 83245 }  -- Call Pet 1-5
 
@@ -1791,8 +1792,12 @@ local function HunterHasLustDuty()
 end
 
 -- Returns true/false, or nil while the pet's spec info isn't available yet
--- (e.g. right after a loading screen).
+-- (e.g. right after a loading screen). A Marksmanship hunter lusts via
+-- Harrier's Cry without any pet, so knowing that spell always satisfies duty.
 local function PetCanLust()
+    -- Screenshot mode still forces the popup, even for a Marksmanship hunter.
+    if IsPlayerSpell(HARRIERS_CRY_ID)
+       and not (PIorityDB and PIorityDB.screenshotMode) then return true end
     if not UnitExists("pet") then return false end
     local getSpec = (C_SpecializationInfo and C_SpecializationInfo.GetSpecialization) or GetSpecialization
     local getInfo = (C_SpecializationInfo and C_SpecializationInfo.GetSpecializationInfo) or GetSpecializationInfo
