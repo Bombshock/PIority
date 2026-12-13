@@ -1,8 +1,8 @@
-## Interface: 120007, 120100
+## Interface: 120107, 120200
 ## Title: PIority
-## Notes: Automatically keeps a Power Infusion (PI_H) macro on your best-ranked group member as a priest, or a Misdirection (MD_H) macro on your tank or pet as a hunter. Only the macro's targeting line is ever touched - your custom lines are preserved.
+## Notes: Automatically keeps a Power Infusion (PI_H) macro on your best-ranked group member as a priest, a Misdirection (MD_H) macro on your tank or pet as a hunter, or a Tricks of the Trade (TOD_H) macro on your tank as a rogue. Only the macro's targeting line is ever touched - your custom lines are preserved.
 ## Author: NeonLazor
-## Version: 1.7.1
+## Version: 1.8
 ## SavedVariables: PIorityDB
 
 PIority_Locale.lua

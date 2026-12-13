@@ -8,6 +8,7 @@ local ADDON_NAME    = "PIority"
 local MACRO_NAME    = "PI_H"
 local PI_SPELL_ID   = 10060
 local MD_SPELL_ID   = 34477  -- Misdirection
+local TOT_SPELL_ID  = 57934  -- Tricks of the Trade
 local MSG_PREFIX    = "PIority"
 local MSG_REQUEST   = "REQUEST"
 local MSG_ANNOUNCE  = "ANNOUNCE"
@@ -23,6 +24,9 @@ end
 
 -- Per-class macro configuration: which macro/spell each supported class manages,
 -- and the default unit the macro returns to on reset / when leaving a group.
+-- tankFollow: auto-pick points the macro at the group's first tank.
+-- noFallback: the /cast line gets no [] fallback, so the macro does nothing
+-- when its @target is invalid instead of casting on the current target.
 local CLASS_CONFIG = {
     PRIEST = {
         macroName   = MACRO_NAME,
@@ -37,6 +41,16 @@ local CLASS_CONFIG = {
         defaultName = "Misdirection",
         resetTarget = "pet",
         resetLabel  = "@pet",
+        tankFollow  = true,
+    },
+    ROGUE = {
+        macroName   = "TOD_H",
+        spellID     = TOT_SPELL_ID,
+        defaultName = "Tricks of the Trade",
+        resetTarget = "none",   -- @none never passes `exists`: macro does nothing
+        resetLabel  = "@none",
+        tankFollow  = true,
+        noFallback  = true,
     },
 }
 
@@ -47,14 +61,21 @@ local function GetActiveProfile()
 end
 
 -- Class-flavored slash command shown in chat messages (/pi for priests,
--- /md for hunters). Both commands are registered and work for every class.
+-- /md for hunters, /tod for rogues). All commands are registered and work
+-- for every class.
 local function PrimarySlash()
     local _, playerClass = UnitClass("player")
-    return playerClass == "HUNTER" and "/md" or "/pi"
+    if playerClass == "HUNTER" then return "/md" end
+    if playerClass == "ROGUE"  then return "/tod" end
+    return "/pi"
 end
 
 local function BuildMacroBody(profile, targetName)
     local spell = GetSpellNameByID(profile.spellID) or profile.defaultName
+    if profile.noFallback then
+        return string.format("#showtooltip %s\n/cast [@%s,exists,nodead] %s",
+            spell, targetName, spell)
+    end
     return string.format("#showtooltip %s\n/cast [@%s,exists,nodead][] %s",
         spell, targetName, spell)
 end
@@ -152,7 +173,10 @@ local function CalcUnitIlvl(unit)
     for _, slot in ipairs(GEAR_SLOTS) do
         local link = GetInventoryItemLink(unit, slot)
         if link then
-            local _, _, _, ilvl = GetItemInfo(link)
+            -- Effective (upgraded) ilvl; the global GetItemInfo is gone in 12.x
+            -- and only ever returned the base ilvl.
+            local ilvl = C_Item and C_Item.GetDetailedItemLevelInfo
+                         and C_Item.GetDetailedItemLevelInfo(link)
             if ilvl and ilvl > 0 then
                 total = total + ilvl
                 count = count + 1
@@ -357,13 +381,25 @@ local function UpdateMacroTarget(profile, targetName)
     if not body then return end
 
     -- Matches any spell name after the conditional so it works in all locales.
-    -- The `.-` swallows the legacy fallback bracket ([@focus] / [@pet,exists])
-    -- from macros created by older versions, migrating them to the new format.
-    local newBody, n = body:gsub(
-        "/cast %[@[^,]+,exists,nodead%].-%[%] ([^\n]+)",
-        "/cast [@" .. targetName .. ",exists,nodead][] %1",
-        1
-    )
+    local newBody, n
+    if profile.noFallback then
+        -- No-fallback format: `/cast [@X,exists,nodead] Spell`. The optional
+        -- `%[?%]?` swallows a [] fallback from a hand-made macro, migrating it
+        -- to the no-fallback format.
+        newBody, n = body:gsub(
+            "/cast %[@[^,]+,exists,nodead%]%s*%[?%]?%s*([^\n]+)",
+            "/cast [@" .. targetName .. ",exists,nodead] %1",
+            1
+        )
+    else
+        -- The `.-` swallows the legacy fallback bracket ([@focus] / [@pet,exists])
+        -- from macros created by older versions, migrating them to the new format.
+        newBody, n = body:gsub(
+            "/cast %[@[^,]+,exists,nodead%].-%[%] ([^\n]+)",
+            "/cast [@" .. targetName .. ",exists,nodead][] %1",
+            1
+        )
+    end
     if n == 0 then
         print("|cffff4444PIority:|r " .. L.MSG_MACRO_NOT_FOUND:format(profile.macroName))
         return
@@ -442,6 +478,80 @@ local function IsRankableSpec(specID)
     return specID ~= nil and not IsSupportSpec(specID)
 end
 
+-------------------------------------------------------------------------------
+-- Manual PI priority override
+-------------------------------------------------------------------------------
+-- PIorityDB.customPriority is an ordered list of DPS specIDs (1 = PI first) the
+-- player arranges in the settings window; PIorityDB.customPriorityEnabled
+-- switches roster ranking to it. A manual order is a pure spec ranking: no sim
+-- gain and no item-level scaling.
+
+-- Every DPS spec the player can order (tanks/healers are never PI targets).
+local function AllRankableSpecs()
+    local list = {}
+    for specID in pairs(SPEC_NAME) do
+        if IsRankableSpec(specID) then list[#list + 1] = specID end
+    end
+    return list
+end
+
+-- DPS specs in sim order (biggest absolute PI gain first) for the current group
+-- size; specs without sim data trail alphabetically.
+local function SimOrderedSpecs()
+    local data  = GetActivePIData()
+    local specs = AllRankableSpecs()
+    table.sort(specs, function(a, b)
+        local ga, gb = PIGain(a, data), PIGain(b, data)
+        if ga and gb and ga ~= gb then return ga > gb end
+        if ga and not gb then return true end
+        if gb and not ga then return false end
+        return SPEC_NAME[a] < SPEC_NAME[b]
+    end)
+    return specs
+end
+
+-- The saved manual order. Seeded from the sim order on first use; unknown or
+-- duplicate entries are dropped and DPS specs missing from it (e.g. a spec added
+-- in a later version) are appended in sim order.
+local function GetCustomPriority()
+    if not PIorityDB then return {} end
+    local saved = PIorityDB.customPriority
+    if type(saved) ~= "table" or #saved == 0 then
+        PIorityDB.customPriority = SimOrderedSpecs()
+        return PIorityDB.customPriority
+    end
+    local seen, list = {}, {}
+    for _, specID in ipairs(saved) do
+        if SPEC_NAME[specID] and IsRankableSpec(specID) and not seen[specID] then
+            seen[specID] = true
+            list[#list + 1] = specID
+        end
+    end
+    local complete = #list == #saved
+    for _, specID in ipairs(AllRankableSpecs()) do
+        if not seen[specID] then complete = false break end
+    end
+    if complete then return saved end
+    for _, specID in ipairs(SimOrderedSpecs()) do
+        if not seen[specID] then list[#list + 1] = specID end
+    end
+    PIorityDB.customPriority = list
+    return list
+end
+
+local function ResetCustomPriority()
+    PIorityDB.customPriority = SimOrderedSpecs()
+end
+
+-- specID -> manual rank (1 = first), or nil when the override is off.
+local function GetManualRankMap()
+    if not (PIorityDB and PIorityDB.customPriorityEnabled) then return nil end
+    local map = {}
+    local list = GetCustomPriority()
+    for i, specID in ipairs(list) do map[specID] = i end
+    return map, #list
+end
+
 local function GetSortedRoster()
     if PIorityDB and PIorityDB.screenshotMode then
         return SCREENSHOT_ROSTER
@@ -480,8 +590,19 @@ local function GetSortedRoster()
         end
     end
 
+    local manualRank, manualCount = GetManualRankMap()
     local data = GetActivePIData()
-    if data then
+    if manualRank then
+        -- Manual override: rank purely by the player's spec order. No sim gain,
+        -- no gear scaling -- same-spec players tie and fall back to alphabetical.
+        for _, m in ipairs(members) do
+            local r = IsRankableSpec(m.specID) and manualRank[m.specID]
+            if r then
+                m.manualRank = r
+                m.score = manualCount - r + 1
+            end
+        end
+    elseif data then
         local avgIlvl = GroupAvgIlvl(members)
         for _, m in ipairs(members) do
             -- Effectiveness = the spec's absolute simmed DPS gain from PI, scaled
@@ -1346,6 +1467,353 @@ C_Timer.After(0, function()
 end)
 
 -------------------------------------------------------------------------------
+-- Manual PI priority (settings section)
+-------------------------------------------------------------------------------
+-- A checkbox switches the roster to a hand-made spec order; while it's on, a
+-- drag-and-drop list of every DPS spec is shown below it and the settings
+-- window grows to fit. The gear warning is always visible.
+-- Scoped in do...end (Lua's 200-local main-chunk limit); names used later are
+-- declared outside.
+
+local manualChkLabelBtn, manualChkLabel, manualWarn, prioResetBtn
+local ApplyManualPrioState
+
+do
+local PRIO_ROW_H   = 20
+local PRIO_VISIBLE = 10                          -- rows visible before scrolling
+local PRIO_TOP     = OPT_TOP + 154               -- section separator
+local PRIO_WARN_Y  = PRIO_TOP + 30               -- warning text top
+local PRIO_LIST_H  = PRIO_VISIBLE * PRIO_ROW_H + 2
+
+optFrame:SetHeight(PRIO_WARN_Y + 40)
+
+local prioSep = optFrame:CreateTexture(nil, "ARTWORK")
+prioSep:SetHeight(1)
+prioSep:SetColorTexture(P.sep[1], P.sep[2], P.sep[3], P.sep[4])
+prioSep:SetPoint("TOPLEFT",  optFrame, "TOPLEFT",  1, -PRIO_TOP)
+prioSep:SetPoint("TOPRIGHT", optFrame, "TOPRIGHT", -1, -PRIO_TOP)
+
+local manualCheck = CreateFrame("Button", nil, optFrame, "BackdropTemplate")
+manualCheck:SetSize(CHK, CHK)
+manualCheck:SetPoint("TOPLEFT", optFrame, "TOPLEFT", 10, -(PRIO_TOP + 10))
+ApplyFlatBg(manualCheck, P.chkBg[1], P.chkBg[2], P.chkBg[3], P.chkBg[4],
+                          P.chkBd[1], P.chkBd[2], P.chkBd[3], P.chkBd[4])
+local manualChkMark = manualCheck:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+manualChkMark:SetAllPoints()
+manualChkMark:SetJustifyH("CENTER")
+manualChkMark:SetJustifyV("MIDDLE")
+function manualCheck:SetChecked(v)
+    if v then
+        manualChkMark:SetText("|cff33FF66v|r")
+        self:SetBackdropBorderColor(P.chkOn[1], P.chkOn[2], P.chkOn[3], P.chkOn[4])
+    else
+        manualChkMark:SetText("")
+        self:SetBackdropBorderColor(P.chkBd[1], P.chkBd[2], P.chkBd[3], P.chkBd[4])
+    end
+end
+manualCheck:SetScript("OnEnter", function(self) self:SetBackdropColor(0.14, 0.14, 0.22, 0.95) end)
+manualCheck:SetScript("OnLeave", function(self)
+    self:SetBackdropColor(P.chkBg[1], P.chkBg[2], P.chkBg[3], P.chkBg[4])
+end)
+
+manualChkLabelBtn = CreateFrame("Button", nil, optFrame)
+manualChkLabelBtn:SetPoint("LEFT", manualCheck, "RIGHT", 5, 0)
+manualChkLabel = manualChkLabelBtn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+manualChkLabel:SetAllPoints()
+manualChkLabel:SetTextColor(P.dim[1], P.dim[2], P.dim[3])
+manualChkLabel:SetText(L.CHK_MANUAL_PRIO)
+manualChkLabelBtn:SetSize(manualChkLabel:GetStringWidth() + 2, CHK)
+manualChkLabelBtn:SetScript("OnEnter", function() manualChkLabel:SetTextColor(1, 0.95, 1) end)
+manualChkLabelBtn:SetScript("OnLeave", function() manualChkLabel:SetTextColor(P.dim[1], P.dim[2], P.dim[3]) end)
+C_Timer.After(0, function()
+    manualChkLabelBtn:SetWidth(math.max(10, manualChkLabel:GetStringWidth() + 2))
+end)
+
+-- Warning: a manual order is blind to item level / gear.
+manualWarn = optFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+manualWarn:SetPoint("TOPLEFT",  optFrame, "TOPLEFT",  10, -PRIO_WARN_Y)
+manualWarn:SetPoint("TOPRIGHT", optFrame, "TOPRIGHT", -10, -PRIO_WARN_Y)
+manualWarn:SetJustifyH("LEFT")
+manualWarn:SetJustifyV("TOP")
+manualWarn:SetWordWrap(true)
+manualWarn:SetTextColor(1.0, 0.62, 0.22)
+manualWarn:SetText(L.OPT_MANUAL_WARN)
+
+-- Drag-and-drop spec list
+local prioList = CreateFrame("Frame", nil, optFrame, "BackdropTemplate")
+prioList:SetPoint("TOPLEFT",  manualWarn, "BOTTOMLEFT",  0, -6)
+prioList:SetPoint("TOPRIGHT", manualWarn, "BOTTOMRIGHT", 0, -6)
+prioList:SetHeight(PRIO_LIST_H)
+ApplyFlatBg(prioList, P.chkBg[1], P.chkBg[2], P.chkBg[3], P.chkBg[4],
+                       P.chkBd[1], P.chkBd[2], P.chkBd[3], P.chkBd[4])
+prioList:Hide()
+
+local prioScroll = CreateFrame("ScrollFrame", nil, prioList)
+prioScroll:SetPoint("TOPLEFT",     prioList, "TOPLEFT",     1,               -1)
+prioScroll:SetPoint("BOTTOMRIGHT", prioList, "BOTTOMRIGHT", -(TRACK_W + 4),  1)
+prioScroll:EnableMouseWheel(true)
+
+local prioContent = CreateFrame("Frame", nil, prioScroll)
+prioContent:SetSize(1, 1)
+prioScroll:SetScrollChild(prioContent)
+
+local prioTrack = CreateFrame("Frame", nil, prioList, "BackdropTemplate")
+prioTrack:SetWidth(TRACK_W)
+prioTrack:SetPoint("TOPRIGHT",    prioList, "TOPRIGHT",    -2, -2)
+prioTrack:SetPoint("BOTTOMRIGHT", prioList, "BOTTOMRIGHT", -2,  2)
+ApplyFlatBg(prioTrack, 0.10, 0.10, 0.15, 1, 0.10, 0.10, 0.15, 0)
+
+local prioThumb = CreateFrame("Frame", nil, prioTrack, "BackdropTemplate")
+prioThumb:SetWidth(TRACK_W)
+ApplyFlatBg(prioThumb, P.border[1], P.border[2], P.border[3], 1,
+                       P.border[1], P.border[2], P.border[3], 0)
+prioThumb:Hide()
+
+local function UpdatePrioThumb()
+    local contentH = prioContent:GetHeight()
+    local viewH    = prioScroll:GetHeight()
+    if contentH <= viewH then prioThumb:Hide(); return end
+    prioThumb:Show()
+    local trackH = prioTrack:GetHeight()
+    local thumbH = math.max(THUMB_MIN, trackH * (viewH / contentH))
+    prioThumb:SetHeight(thumbH)
+    local maxScroll = prioScroll:GetVerticalScrollRange()
+    local frac      = maxScroll > 0 and (prioScroll:GetVerticalScroll() / maxScroll) or 0
+    prioThumb:ClearAllPoints()
+    prioThumb:SetPoint("TOP", prioTrack, "TOP", 0, -frac * (trackH - thumbH))
+end
+
+local function ScrollPrioBy(dy)
+    local max = prioScroll:GetVerticalScrollRange()
+    prioScroll:SetVerticalScroll(math.max(0, math.min(max, prioScroll:GetVerticalScroll() + dy)))
+    UpdatePrioThumb()
+end
+
+prioScroll:SetScript("OnMouseWheel", function(_, delta) ScrollPrioBy(-delta * PRIO_ROW_H) end)
+prioScroll:SetScript("OnSizeChanged", function(self)
+    prioContent:SetWidth(self:GetWidth())
+    UpdatePrioThumb()
+end)
+
+-- Insertion marker shown between rows while dragging.
+local prioMarker = prioContent:CreateTexture(nil, "OVERLAY")
+prioMarker:SetHeight(2)
+prioMarker:SetColorTexture(P.accent[1], P.accent[2], P.accent[3], 1)
+prioMarker:Hide()
+
+-- Floating copy of the dragged row that follows the cursor.
+local prioGhost = CreateFrame("Frame", nil, UIParent, "BackdropTemplate")
+prioGhost:SetFrameStrata("TOOLTIP")
+prioGhost:SetHeight(PRIO_ROW_H)
+ApplyFlatBg(prioGhost, P.btnHov[1], P.btnHov[2], P.btnHov[3], 0.95,
+                       P.accent[1], P.accent[2], P.accent[3], 1)
+local ghostIcon = prioGhost:CreateTexture(nil, "ARTWORK")
+ghostIcon:SetSize(PRIO_ROW_H - 4, PRIO_ROW_H - 4)
+ghostIcon:SetPoint("LEFT", prioGhost, "LEFT", 26, 0)
+ghostIcon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+local ghostText = prioGhost:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+ghostText:SetPoint("LEFT", ghostIcon, "RIGHT", 6, 0)
+prioGhost:Hide()
+
+local prioRows = {}
+local dragFrom, dropAt  -- list index being dragged, insertion slot (1..n+1)
+
+-- Display name ("Fire Mage", localized), icon and class colour for a spec.
+local function SpecDisplay(specID)
+    local _, specName, _, icon, _, classFile, className = GetSpecializationInfoByID(specID)
+    local label = (specName and className) and (specName .. " " .. className)
+                  or SPEC_NAME[specID] or ("Spec " .. specID)
+    local cc = classFile and RAID_CLASS_COLORS[classFile]
+    return label, icon, cc
+end
+
+local function OnPriorityChanged()
+    if frame:IsShown() then frame.Refresh() end
+    -- EditMacro is protected in combat; autopick catches up on the next roster event.
+    if not InCombatLockdown() then TryAutopick() end
+end
+
+local RefreshPrioList  -- defined below; rows call it after a drop
+
+local function StopPrioDrag()
+    prioList:SetScript("OnUpdate", nil)
+    prioGhost:Hide()
+    prioMarker:Hide()
+    if dragFrom and prioRows[dragFrom] then prioRows[dragFrom]:SetAlpha(1) end
+    dragFrom, dropAt = nil, nil
+end
+
+-- Insertion slot under the cursor, from the cursor's offset below the top of
+-- the (scrolled) list content.
+local function PrioDropSlot(cy)
+    local top = prioScroll:GetTop()
+    if not top then return nil end
+    local offset = (top - cy) + prioScroll:GetVerticalScroll()
+    local n = #GetCustomPriority()
+    local slot = math.floor(offset / PRIO_ROW_H + 0.5) + 1
+    return math.max(1, math.min(n + 1, slot))
+end
+
+local function PrioDragUpdate(_, elapsed)
+    local _, cy = GetCursorPosition()
+    cy = cy / prioList:GetEffectiveScale()
+
+    -- Auto-scroll when the cursor nears (or passes) the list's top/bottom edge.
+    local top, bottom = prioScroll:GetTop(), prioScroll:GetBottom()
+    if top and cy > top - 14 then
+        ScrollPrioBy(-elapsed * 160)
+    elseif bottom and cy < bottom + 14 then
+        ScrollPrioBy(elapsed * 160)
+    end
+
+    prioGhost:ClearAllPoints()
+    prioGhost:SetPoint("LEFT", UIParent, "BOTTOMLEFT", prioList:GetLeft() or 0, cy)
+
+    dropAt = PrioDropSlot(cy)
+    if dropAt then
+        local y = -(dropAt - 1) * PRIO_ROW_H + 1
+        prioMarker:ClearAllPoints()
+        prioMarker:SetPoint("TOPLEFT",  prioContent, "TOPLEFT",  0, y)
+        prioMarker:SetPoint("TOPRIGHT", prioContent, "TOPRIGHT", 0, y)
+        prioMarker:Show()
+    end
+end
+
+local function StartPrioDrag(row)
+    local specID = GetCustomPriority()[row.index]
+    if not specID then return end
+    dragFrom = row.index
+    local label, icon, cc = SpecDisplay(specID)
+    ghostIcon:SetTexture(icon)
+    ghostText:SetText(label)
+    if cc then ghostText:SetTextColor(cc.r, cc.g, cc.b) else ghostText:SetTextColor(1, 1, 1) end
+    prioGhost:SetWidth(prioList:GetWidth())
+    prioGhost:Show()
+    row:SetAlpha(0.35)
+    prioList:SetScript("OnUpdate", PrioDragUpdate)
+end
+
+local function FinishPrioDrag()
+    local from, to = dragFrom, dropAt
+    StopPrioDrag()
+    if not (from and to) or to == from or to == from + 1 then return end
+    local list = GetCustomPriority()
+    local specID = table.remove(list, from)
+    if to > from then to = to - 1 end
+    table.insert(list, to, specID)
+    RefreshPrioList()
+    OnPriorityChanged()
+end
+
+local function MakePrioRow(i)
+    local row = CreateFrame("Button", nil, prioContent)
+    row:SetHeight(PRIO_ROW_H)
+    row:SetPoint("TOPLEFT",  prioContent, "TOPLEFT",  0, -(i - 1) * PRIO_ROW_H)
+    row:SetPoint("TOPRIGHT", prioContent, "TOPRIGHT", 0, -(i - 1) * PRIO_ROW_H)
+    if i % 2 == 0 then
+        local bg = row:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints()
+        bg:SetColorTexture(1, 1, 1, 0.03)
+    end
+    row:SetHighlightTexture("Interface/Buttons/WHITE8X8")
+    row:GetHighlightTexture():SetVertexColor(1, 1, 1, 0.07)
+
+    local rank = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    rank:SetPoint("LEFT", row, "LEFT", 2, 0)
+    rank:SetWidth(20)
+    rank:SetJustifyH("RIGHT")
+    rank:SetTextColor(P.dim[1], P.dim[2], P.dim[3])
+    row.rank = rank
+
+    local icon = row:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(PRIO_ROW_H - 4, PRIO_ROW_H - 4)
+    icon:SetPoint("LEFT", rank, "RIGHT", 4, 0)
+    icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    row.icon = icon
+
+    -- Grip glyph on the right hints that rows can be dragged.
+    local grip = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    grip:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+    grip:SetTextColor(P.btnBd[1] * 1.6, P.btnBd[2] * 1.6, P.btnBd[3] * 1.6)
+    grip:SetText("=")
+
+    local name = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    name:SetPoint("LEFT",  icon, "RIGHT", 6, 0)
+    name:SetPoint("RIGHT", grip, "LEFT", -4, 0)
+    name:SetJustifyH("LEFT")
+    row.name = name
+
+    row:RegisterForDrag("LeftButton")
+    row:SetScript("OnDragStart", StartPrioDrag)
+    row:SetScript("OnDragStop", FinishPrioDrag)
+    return row
+end
+
+RefreshPrioList = function()
+    local list = GetCustomPriority()
+    prioContent:SetWidth(prioScroll:GetWidth())
+    prioContent:SetHeight(math.max(1, #list * PRIO_ROW_H))
+    for i, specID in ipairs(list) do
+        local row = prioRows[i] or MakePrioRow(i)
+        prioRows[i] = row
+        row.index = i
+        local label, icon, cc = SpecDisplay(specID)
+        row.rank:SetText(i .. ".")
+        row.icon:SetTexture(icon)
+        row.name:SetText(label)
+        if cc then row.name:SetTextColor(cc.r, cc.g, cc.b) else row.name:SetTextColor(1, 1, 1) end
+        row:SetAlpha(1)
+        row:Show()
+    end
+    for i = #list + 1, #prioRows do prioRows[i]:Hide() end
+    UpdatePrioThumb()
+end
+
+prioResetBtn = MakeFlatBtn(optFrame, L.BTN_PRIO_RESET, nil, 22)
+prioResetBtn:SetPoint("TOPLEFT", prioList, "BOTTOMLEFT", 0, -6)
+AutoSizeBtn(prioResetBtn)
+prioResetBtn:SetScript("OnClick", function()
+    StopPrioDrag()
+    ResetCustomPriority()
+    prioScroll:SetVerticalScroll(0)
+    RefreshPrioList()
+    OnPriorityChanged()
+end)
+prioResetBtn:Hide()
+
+-- Sync checkbox, list visibility and window height with the saved setting.
+-- The height follows the warning's wrapped height, which varies by locale.
+function ApplyManualPrioState()
+    local on = PIorityDB and PIorityDB.customPriorityEnabled and true or false
+    manualCheck:SetChecked(on)
+    StopPrioDrag()
+    local warnH = math.max(12, math.ceil(manualWarn:GetStringHeight() or 12))
+    local bottom = PRIO_WARN_Y + warnH
+    if on then
+        prioList:Show()
+        prioResetBtn:Show()
+        optFrame:SetHeight(bottom + 6 + PRIO_LIST_H + 38)
+        RefreshPrioList()
+    else
+        prioList:Hide()
+        prioResetBtn:Hide()
+        optFrame:SetHeight(bottom + 10)
+    end
+end
+
+local function OnManualToggle()
+    PIorityDB.customPriorityEnabled = not PIorityDB.customPriorityEnabled
+    ApplyManualPrioState()
+    OnPriorityChanged()
+end
+manualCheck:SetScript("OnClick", OnManualToggle)
+manualChkLabelBtn:SetScript("OnClick", OnManualToggle)
+optFrame:HookScript("OnHide", StopPrioDrag)
+-- Re-measure on show: the warning's wrapped height is only reliable once laid out.
+optFrame:HookScript("OnShow", ApplyManualPrioState)
+end -- Manual PI priority
+
+-------------------------------------------------------------------------------
 -- Roster rows
 -------------------------------------------------------------------------------
 
@@ -1408,6 +1876,9 @@ local function MakeRow(index)
         GameTooltip:AddDoubleLine("Spec",       d.spec,  P.dim[1], P.dim[2], P.dim[3], 1, 1, 1)
         GameTooltip:AddDoubleLine("Level",      d.level, P.dim[1], P.dim[2], P.dim[3], 1, 1, 1)
         GameTooltip:AddDoubleLine("Item Level", d.ilvl,  P.dim[1], P.dim[2], P.dim[3], 1, 1, 1)
+        if d.rank then
+            GameTooltip:AddDoubleLine(L.TIP_MANUAL_RANK, d.rank, P.dim[1], P.dim[2], P.dim[3], 0.70, 0.60, 0.87)
+        end
         GameTooltip:Show()
     end)
     btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1496,10 +1967,15 @@ function frame.Refresh()
         -- the player's item level vs the group, so the shown number matches the
         -- ranking order. Falls back to the raw gain when unscored (screenshot
         -- roster).
-        local gain = entry.score or entry.pigain
-        row.piGainText:SetText(gain
-            and ("|cff00ff96+%s|r"):format(FormatGain(gain))
-            or  "|cff444455-|r")
+        -- Manual priority shows the player's rank instead of a DPS number.
+        if entry.manualRank then
+            row.piGainText:SetText(("|cffb399dd#%d|r"):format(entry.manualRank))
+        else
+            local gain = entry.score or entry.pigain
+            row.piGainText:SetText(gain
+                and ("|cff00ff96+%s|r"):format(FormatGain(gain))
+                or  "|cff444455-|r")
+        end
 
         -- Level / item level now live in the tooltip built by the row OnEnter.
         row.tipData = {
@@ -1508,6 +1984,7 @@ function frame.Refresh()
             spec  = specStr,
             level = (entry.level and entry.level > 0) and tostring(entry.level) or "-",
             ilvl  = entry.ilvl and ("|cffffd700" .. entry.ilvl .. "|r") or "-",
+            rank  = entry.manualRank and ("#" .. entry.manualRank),
         }
 
         row.marker:SetText(entry.name == lastTarget and "|cff00ff96>|r" or "")
@@ -1557,19 +2034,21 @@ NotifyScanComplete = function()
     if not frame:IsShown() then frame:Show() end
 end
 
--- Hunter auto-pick: targets the first tank in the group. The solo case (own pet)
--- is covered by the leave-group reset, since @pet is the hunter macro's default.
--- Self-contained (checks the autopick setting and class on its own) so it's safe to call
--- from any event handler without needing the inspect/spec-cache machinery priests rely on.
-local function TryAutopickHunter()
+-- Tank-follow auto-pick (hunter Misdirection / rogue Tricks of the Trade):
+-- targets the first tank in the group. The out-of-group case is covered by the
+-- leave-group reset (@pet for hunters; @none for rogues, whose macro then does
+-- nothing). Self-contained (checks the autopick setting and class on its own)
+-- so it's safe to call from any event handler without needing the
+-- inspect/spec-cache machinery priests rely on.
+local function TryAutopickTank()
     if not PIorityDB or not PIorityDB.autopick then return end
-    local _, playerClass = UnitClass("player")
-    if playerClass ~= "HUNTER" then return end
+    local profile = GetActiveProfile()
+    if not (profile and profile.tankFollow) then return end
     if GetNumGroupMembers() == 0 then return end
 
     local target = FindFirstTank()
     if target and GetLastTarget() ~= target then
-        UpdateMacroTarget(CLASS_CONFIG.HUNTER, target)
+        UpdateMacroTarget(profile, target)
         SetLastTarget(target)
         statusLabel:SetText(L.STATUS_AUTO .. "|cff00ff96" .. target .. "|r")
         frame.Refresh()
@@ -1766,7 +2245,14 @@ end
 -- pet. Warn when the summoned pet isn't Ferocity and offer a secure button
 -- that dismisses the current pet and then calls a Ferocity one from the call
 -- slots ([nopet] conditional: first click dismisses, second click calls).
+--
+-- Wrapped in do...end so its helpers don't count toward Lua's 200-local limit
+-- on the main chunk; only the names used later are declared outside.
 
+local blDismissed, blPendingRefresh, blTitle
+local RestoreBLLayout, ScheduleBLCheck, RefreshBLWarning
+
+do
 local LUST_CLASSES     = { SHAMAN = true, MAGE = true, EVOKER = true }
 local FEROCITY_SPEC_ID = 74                   -- pet specs: 74 Ferocity, 79 Cunning, 81 Tenacity
 local PRIMAL_RAGE_IDS  = { 272678, 264667 }   -- pet lust; fallback when spec info isn't ready
@@ -1774,7 +2260,7 @@ local HARRIERS_CRY_ID  = 466904               -- MM's own lust (11.1+); needs no
 local DISMISS_PET_ID   = 2641
 local CALL_PET_IDS     = { 883, 83242, 83243, 83244, 83245 }  -- Call Pet 1-5
 
-local blTimer, blDismissed, blPendingRefresh
+local blTimer
 local blRetries  = 0
 local blFeroSlot, blFeroName
 
@@ -1840,7 +2326,7 @@ end)
 ApplyFlatBg(blFrame, P.bg[1], P.bg[2], P.bg[3], P.bg[4], 0.75, 0.25, 0.25, 1)
 blFrame:Hide()
 
-local function RestoreBLLayout()
+function RestoreBLLayout()
     local l = PIorityDB and PIorityDB.blLayout
     if l then
         blFrame:ClearAllPoints()
@@ -1858,7 +2344,7 @@ C_Timer.After(0, function()
     if iconPath then blIcon:SetTexture(iconPath) end
 end)
 
-local blTitle = blFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+blTitle = blFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
 blTitle:SetPoint("TOPLEFT", blIcon, "TOPRIGHT", 8, -1)
 blTitle:SetPoint("RIGHT", blFrame, "RIGHT", -26, 0)
 blTitle:SetJustifyH("LEFT")
@@ -1917,9 +2403,7 @@ blSwapBtn:SetScript("OnLeave", function(self)
     GameTooltip:Hide()
 end)
 
-local ScheduleBLCheck  -- forward-declared for the retry below
-
-local function RefreshBLWarning()
+function RefreshBLWarning()
     -- Secure attributes and protected-button visibility can't change in combat;
     -- defer the whole refresh to PLAYER_REGEN_ENABLED.
     if InCombatLockdown() then blPendingRefresh = true; return end
@@ -1978,6 +2462,7 @@ ScheduleBLCheck = function()
         RefreshBLWarning()
     end)
 end
+end -- Bloodlust watch
 
 -------------------------------------------------------------------------------
 -- Minimap button
@@ -2102,141 +2587,158 @@ eventFrame:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
 eventFrame:RegisterEvent("CHAT_MSG_ADDON")
 eventFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
 
+-- ADDON_LOADED / PLAYER_LOGIN live in their own functions: Lua 5.1 caps a
+-- function at 60 upvalues, which a single OnEvent handler exceeds.
+local function OnAddonLoaded()
+    PIorityDB = PIorityDB or {}
+    if PIorityDB.priority then PIorityDB.priority = nil end
+    -- Legacy account-wide target: dropped in favor of per-character charTargets.
+    -- The macro still holds the value, so PLAYER_LOGIN re-seeds it from there.
+    if PIorityDB.lastTarget then PIorityDB.lastTarget = nil end
+
+    -- Screenshot mode: force English and re-apply text to widgets already created.
+    if PIorityDB.screenshotMode then
+        ApplyEnglishLocale()
+        reInspectBtn.label:SetText(L.BTN_REINSPECT)
+        AutoSizeBtn(reInspectBtn)
+        notifToggleBtn.label:SetText(L.BTN_ALERT_POS)
+        AutoSizeBtn(notifToggleBtn)
+        resetBtn.label:SetText(L.BTN_RESET)
+        AutoSizeBtn(resetBtn)
+        chkLabel:SetText(L.CHK_AUTOPICK)
+        C_Timer.After(0, function()
+            chkLabelBtn:SetWidth(math.max(10, chkLabel:GetStringWidth() + 2))
+        end)
+        sharedChkLabel:SetText(L.CHK_SHARED_POS)
+        C_Timer.After(0, function()
+            sharedChkLabelBtn:SetWidth(math.max(10, sharedChkLabel:GetStringWidth() + 2))
+        end)
+        manualChkLabel:SetText(L.CHK_MANUAL_PRIO)
+        C_Timer.After(0, function()
+            manualChkLabelBtn:SetWidth(math.max(10, manualChkLabel:GetStringWidth() + 2))
+        end)
+        manualWarn:SetText(L.OPT_MANUAL_WARN)
+        prioResetBtn.label:SetText(L.BTN_PRIO_RESET)
+        AutoSizeBtn(prioResetBtn)
+        blTitle:SetText(L.BL_WARN_TITLE)
+        statusLabel:SetText(L.STATUS_NONE)
+    end
+
+    -- Redirect caches to persisted subtables so writes survive reloads.
+    PIorityDB.specCache = PIorityDB.specCache or {}
+    PIorityDB.ilvlCache = PIorityDB.ilvlCache or {}
+    specCache = PIorityDB.specCache
+    ilvlCache = PIorityDB.ilvlCache
+
+    -- Defaults for new settings
+    if PIorityDB.soundKey == nil then PIorityDB.soundKey = "RAID_WARNING" end
+
+    -- Drop entries for players not in the current group (stale data from last session).
+    PruneCacheToGroup()
+
+    -- One-time seeding (backwards compatibility): the first character that
+    -- logs in with shared positions enabled defines the account-wide
+    -- position for all others. Its own layout wins — promote any
+    -- per-character layout this character may have over the shared slots.
+    if not PIorityDB.sharedLayoutSeeded and PIorityDB.sharedLayout ~= false then
+        local mine = PIorityDB.charLayouts and PIorityDB.charLayouts[CharKey()]
+        if mine then
+            if mine.layout    then PIorityDB.layout    = mine.layout end
+            if mine.optLayout then PIorityDB.optLayout = mine.optLayout end
+        end
+        PIorityDB.sharedLayoutSeeded = true
+    end
+
+    RestoreFrameLayout()
+    RestoreOptLayout()
+    RestoreNotifLayout()
+    RestoreBLLayout()
+    autopickCheck:SetChecked(PIorityDB.autopick and true or false)
+    sharedPosCheck:SetChecked(PIorityDB.sharedLayout ~= false)
+    ApplyManualPrioState()
+    UpdateSoundDropLabel()
+
+    -- The alert-position button configures the PI request notification,
+    -- which only priests ever receive — disable it (with the dimmed flat-button
+    -- style) for everyone else. Screenshot mode keeps the full UI enabled.
+    local _, playerClass = UnitClass("player")
+    if playerClass ~= "PRIEST" and not PIorityDB.screenshotMode then
+        notifToggleBtn:SetEnabled(false)
+        priestOnlyLabel:Show()
+    end
+
+    -- Bloodlust watch only matters for hunters; skip the event traffic otherwise.
+    if playerClass == "HUNTER" then
+        eventFrame:RegisterUnitEvent("UNIT_PET", "player")
+        eventFrame:RegisterEvent("PET_STABLE_UPDATE")
+        eventFrame:RegisterEvent("SPELLS_CHANGED")
+        eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+    end
+    print("|cff00ff96" .. L.TITLE .. "|r " .. L.MSG_LOADED:format(PrimarySlash()))
+
+end
+
+local function OnPlayerLogin()
+    -- WoW's per-character layout cache (layout-local.txt) restores named
+    -- user-placed frames after ADDON_LOADED, stomping the positions applied
+    -- there. Re-apply ours on top so PIorityDB always wins; together with
+    -- SetDontSavePosition this also neutralizes stale cache entries left
+    -- behind by older versions.
+    RestoreFrameLayout()
+    RestoreOptLayout()
+    RestoreNotifLayout()
+    RestoreBLLayout()
+    C_ChatInfo.RegisterAddonMessagePrefix(MSG_PREFIX)
+    -- Macro list is ready at this point, safe to create if missing.
+    local profile = GetActiveProfile()
+    if profile and GetMacroIndexByName(profile.macroName) == 0 then
+        local idx = CreateClassMacro(profile, BuildResetMacroBody(profile))
+        if idx and idx > 0 then
+            print("|cff00ff96PIority:|r " .. L.MSG_MACRO_CREATED:format(profile.macroName))
+        else
+            print("|cffff4444PIority:|r " .. L.MSG_MACRO_LIMIT:format(profile.macroName))
+        end
+    end
+    -- Warm the macro-target cache while out of combat, so the PI request
+    -- popup still resolves the current target during the first fight even
+    -- if the priest never touches the UI (GetMacroBody is nil in combat).
+    if profile then GetMacroTarget(profile) end
+    -- No saved target for this character: adopt whatever the macro currently
+    -- targets (covers upgrades from the old account-wide setting and manual edits).
+    if profile and GetLastTarget() == nil then
+        local current = GetMacroTarget(profile)
+        if current and current ~= profile.resetTarget then
+            SetLastTarget(current)
+        end
+    end
+    -- In screenshot mode open the window automatically with fake data.
+    if PIorityDB and PIorityDB.screenshotMode then
+        frame.Refresh()
+        frame:Show()
+        print("|cff00ff96PIority:|r |cffffff00[Screenshot mode active]|r  /pi screenshot off to exit")
+    else
+        -- Announce to any existing group members that this addon is loaded.
+        ScheduleAnnounce()
+        -- Reopen the window if it was open before the last reload/logout.
+        if PIorityDB and PIorityDB.windowOpen then
+            CachePlayerSpec()
+            frame.Refresh()
+            frame:Show()
+        end
+    end
+    minimapBtn.Init()
+end
+
 eventFrame:SetScript("OnEvent", function(_, event, ...)
     local arg1, arg2, arg3, arg4 = ...
     if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
-        PIorityDB = PIorityDB or {}
-        if PIorityDB.priority then PIorityDB.priority = nil end
-        -- Legacy account-wide target: dropped in favor of per-character charTargets.
-        -- The macro still holds the value, so PLAYER_LOGIN re-seeds it from there.
-        if PIorityDB.lastTarget then PIorityDB.lastTarget = nil end
-
-        -- Screenshot mode: force English and re-apply text to widgets already created.
-        if PIorityDB.screenshotMode then
-            ApplyEnglishLocale()
-            reInspectBtn.label:SetText(L.BTN_REINSPECT)
-            AutoSizeBtn(reInspectBtn)
-            notifToggleBtn.label:SetText(L.BTN_ALERT_POS)
-            AutoSizeBtn(notifToggleBtn)
-            resetBtn.label:SetText(L.BTN_RESET)
-            AutoSizeBtn(resetBtn)
-            chkLabel:SetText(L.CHK_AUTOPICK)
-            C_Timer.After(0, function()
-                chkLabelBtn:SetWidth(math.max(10, chkLabel:GetStringWidth() + 2))
-            end)
-            sharedChkLabel:SetText(L.CHK_SHARED_POS)
-            C_Timer.After(0, function()
-                sharedChkLabelBtn:SetWidth(math.max(10, sharedChkLabel:GetStringWidth() + 2))
-            end)
-            blTitle:SetText(L.BL_WARN_TITLE)
-            statusLabel:SetText(L.STATUS_NONE)
-        end
-
-        -- Redirect caches to persisted subtables so writes survive reloads.
-        PIorityDB.specCache = PIorityDB.specCache or {}
-        PIorityDB.ilvlCache = PIorityDB.ilvlCache or {}
-        specCache = PIorityDB.specCache
-        ilvlCache = PIorityDB.ilvlCache
-
-        -- Defaults for new settings
-        if PIorityDB.soundKey == nil then PIorityDB.soundKey = "RAID_WARNING" end
-
-        -- Drop entries for players not in the current group (stale data from last session).
-        PruneCacheToGroup()
-
-        -- One-time seeding (backwards compatibility): the first character that
-        -- logs in with shared positions enabled defines the account-wide
-        -- position for all others. Its own layout wins — promote any
-        -- per-character layout this character may have over the shared slots.
-        if not PIorityDB.sharedLayoutSeeded and PIorityDB.sharedLayout ~= false then
-            local mine = PIorityDB.charLayouts and PIorityDB.charLayouts[CharKey()]
-            if mine then
-                if mine.layout    then PIorityDB.layout    = mine.layout end
-                if mine.optLayout then PIorityDB.optLayout = mine.optLayout end
-            end
-            PIorityDB.sharedLayoutSeeded = true
-        end
-
-        RestoreFrameLayout()
-        RestoreOptLayout()
-        RestoreNotifLayout()
-        RestoreBLLayout()
-        autopickCheck:SetChecked(PIorityDB.autopick and true or false)
-        sharedPosCheck:SetChecked(PIorityDB.sharedLayout ~= false)
-        UpdateSoundDropLabel()
-
-        -- The alert-position button configures the PI request notification,
-        -- which only priests ever receive — disable it (with the dimmed flat-button
-        -- style) for everyone else. Screenshot mode keeps the full UI enabled.
-        local _, playerClass = UnitClass("player")
-        if playerClass ~= "PRIEST" and not PIorityDB.screenshotMode then
-            notifToggleBtn:SetEnabled(false)
-            priestOnlyLabel:Show()
-        end
-
-        -- Bloodlust watch only matters for hunters; skip the event traffic otherwise.
-        if playerClass == "HUNTER" then
-            eventFrame:RegisterUnitEvent("UNIT_PET", "player")
-            eventFrame:RegisterEvent("PET_STABLE_UPDATE")
-            eventFrame:RegisterEvent("SPELLS_CHANGED")
-            eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
-        end
-        print("|cff00ff96" .. L.TITLE .. "|r " .. L.MSG_LOADED:format(PrimarySlash()))
-
+        OnAddonLoaded()
     elseif event == "PLAYER_LOGIN" then
-        -- WoW's per-character layout cache (layout-local.txt) restores named
-        -- user-placed frames after ADDON_LOADED, stomping the positions applied
-        -- there. Re-apply ours on top so PIorityDB always wins; together with
-        -- SetDontSavePosition this also neutralizes stale cache entries left
-        -- behind by older versions.
-        RestoreFrameLayout()
-        RestoreOptLayout()
-        RestoreNotifLayout()
-        RestoreBLLayout()
-        C_ChatInfo.RegisterAddonMessagePrefix(MSG_PREFIX)
-        -- Macro list is ready at this point, safe to create if missing.
-        local profile = GetActiveProfile()
-        if profile and GetMacroIndexByName(profile.macroName) == 0 then
-            local idx = CreateClassMacro(profile, BuildResetMacroBody(profile))
-            if idx and idx > 0 then
-                print("|cff00ff96PIority:|r " .. L.MSG_MACRO_CREATED:format(profile.macroName))
-            else
-                print("|cffff4444PIority:|r " .. L.MSG_MACRO_LIMIT:format(profile.macroName))
-            end
-        end
-        -- Warm the macro-target cache while out of combat, so the PI request
-        -- popup still resolves the current target during the first fight even
-        -- if the priest never touches the UI (GetMacroBody is nil in combat).
-        if profile then GetMacroTarget(profile) end
-        -- No saved target for this character: adopt whatever the macro currently
-        -- targets (covers upgrades from the old account-wide setting and manual edits).
-        if profile and GetLastTarget() == nil then
-            local current = GetMacroTarget(profile)
-            if current and current ~= profile.resetTarget then
-                SetLastTarget(current)
-            end
-        end
-        -- In screenshot mode open the window automatically with fake data.
-        if PIorityDB and PIorityDB.screenshotMode then
-            frame.Refresh()
-            frame:Show()
-            print("|cff00ff96PIority:|r |cffffff00[Screenshot mode active]|r  /pi screenshot off to exit")
-        else
-            -- Announce to any existing group members that this addon is loaded.
-            ScheduleAnnounce()
-            -- Reopen the window if it was open before the last reload/logout.
-            if PIorityDB and PIorityDB.windowOpen then
-                CachePlayerSpec()
-                frame.Refresh()
-                frame:Show()
-            end
-        end
-        minimapBtn.Init()
-
+        OnPlayerLogin()
     elseif event == "PLAYER_ENTERING_WORLD" then
         CachePlayerSpec()
         QueueInspects()
-        TryAutopickHunter()
+        TryAutopickTank()
         ScheduleBLCheck()
 
     elseif event == "GROUP_ROSTER_UPDATE" then
@@ -2248,7 +2750,7 @@ eventFrame:SetScript("OnEvent", function(_, event, ...)
         if GetNumGroupMembers() == 0 and GetLastTarget() then
             ResetPITarget()
         end
-        TryAutopickHunter()
+        TryAutopickTank()
         -- Group composition changed: a previously dismissed BL warning may apply again.
         blDismissed = false
         ScheduleBLCheck()
@@ -2344,6 +2846,7 @@ SlashCmdList["PIREQUEST"] = function() SendPIRequest() end
 
 SLASH_PIH1 = "/pi"
 SLASH_PIH2 = "/md"
+SLASH_PIH3 = "/tod"
 SlashCmdList["PIH"] = function(msg)
     local cmd, rest = msg:match("^(%S*)%s*(.*)")
     cmd = (cmd or ""):lower()

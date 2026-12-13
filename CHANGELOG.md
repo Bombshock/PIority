@@ -2,6 +2,15 @@
 
 All notable changes to PIority are documented here.
 
+## [1.8] - 2026-12-13
+
+### Added
+- **Manual PI priority** — a new *Manual PI priority* checkbox in Settings reveals a drag-and-drop list of every DPS spec. While it's on, the roster (and auto-pick) ranks players purely by your spec order and shows their rank (`#1`, `#2`, ...) instead of a DPS gain; item level and sim data no longer affect the order, and the settings window warns about that. Untick it to return to the sim ranking; *Reset to sim order* rebuilds the list from the current sim data.
+- **Rogue Tricks of the Trade support** — as a rogue, PIority keeps a TOD_H macro on the first tank in your group; with no tank the macro casts nothing (no fallback target). `/tod` toggles the window and, like `/pi` and `/md`, works for every class.
+
+### Changed
+- **Ready for patch 12.2** — the TOC now declares the live 12.1.7 client and the 12.2.0 PTR (`120107, 120200`), so the addon loads without an "out of date" flag on either and keeps working the day 12.2 goes live. The old `120007`/`120100` numbers are dropped, since no client runs them any more. No code uses an API that 12.2.0 removes.
+
 ## [1.7.1] - 2026-08-27
 
 ### Fixed

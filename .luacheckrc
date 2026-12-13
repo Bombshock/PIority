@@ -15,7 +15,7 @@ globals = {
     "PIorityDB",            -- SavedVariables table
     "ProcessInspectQueue",  -- forward-declared, cross-function helper
     "SlashCmdList",
-    "SLASH_PIH1", "SLASH_PIH2", "SLASH_PIREQUEST1",
+    "SLASH_PIH1", "SLASH_PIH2", "SLASH_PIH3", "SLASH_PIREQUEST1",
 }
 
 -- WoW API surface used by the addon (read-only). Anything NOT listed here that
@@ -23,13 +23,13 @@ globals = {
 -- caught, while these known calls stay quiet.
 read_globals = {
     "ActionButton_HideOverlayGlow", "ActionButton_ShowOverlayGlow", "Ambiguate",
-    "C_ChatInfo", "C_SpecializationInfo", "C_Spell", "C_StableInfo", "C_Timer",
+    "C_ChatInfo", "C_Item", "C_SpecializationInfo", "C_Spell", "C_StableInfo", "C_Timer",
     "C_TTSSettings", "C_VoiceChat", "CanInspect", "CreateFrame", "CreateMacro",
     "EditMacro", "Enum", "GameTooltip", "GetAverageItemLevel", "GetCursorPosition",
-    "GetInspectSpecialization", "GetInventoryItemLink", "GetItemInfo", "GetLocale",
+    "GetInspectSpecialization", "GetInventoryItemLink", "GetLocale",
     "GetMacroBody",
     "GetMacroIndexByName", "GetNumGroupMembers", "GetRealmName", "GetSpecialization",
-    "GetSpecializationInfo", "GetSpecializationRoleByID", "GetSpellInfo", "GetSpellTexture",
+    "GetSpecializationInfo", "GetSpecializationInfoByID", "GetSpecializationRoleByID", "GetSpellInfo", "GetSpellTexture",
     "GetTime", "InCombatLockdown", "IsInGroup", "IsInRaid", "IsPlayerSpell",
     "IsSpellKnown", "Minimap",
     "NotifyInspect", "PlaySound", "RAID_CLASS_COLORS", "ReloadUI", "SOUNDKIT",
